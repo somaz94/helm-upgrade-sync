@@ -164,10 +164,10 @@ def _do_rollback(
         return 1
 
     if is_downgrade:
-        handle_downgrade_rollback(
+        ok = handle_downgrade_rollback(
             config, chart_dir, helmfile_path, live_ver, backup_ver,
         )
-        return 0
+        return 0 if ok else 1
 
     print()
     print("Rollback complete! Run 'helmfile diff' to verify, then 'helmfile apply'.")

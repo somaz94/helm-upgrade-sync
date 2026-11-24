@@ -782,8 +782,12 @@ def verify_image_with_fallback(
 
 def rollback_with_webhook_handling(
     config: dict, chart_dir: Path, helmfile_path: Path | None
-) -> None:
+) -> bool:
     """Run the 7-step kubectl flow for CR-downgrade rollback.
+
+    Returns True when the rollback applied, False when step 1, the helm
+    rollback or ``helmfile apply`` failed. Once the webhook is gone, steps
+    5-6 always run so a failure never leaves it deleted or the operator at 0.
 
     Bash counterpart: ``rollback_with_webhook_handling``. Steps:
       1. Scale operator StatefulSet down (replicas=0), wait for pod delete.
@@ -814,14 +818,29 @@ def rollback_with_webhook_handling(
 
     print()
     print(f"  [1/7] Scaling down operator ({operator_ns}/{operator_sts})...")
-    kubectl_run(
+    scale_down = kubectl_run(
         "-n", operator_ns, "scale", "statefulset", operator_sts, "--replicas=0",
         capture_output=False,
     )
-    kubectl_run(
+    if scale_down.returncode != 0:
+        print()
+        print(f"  ERROR: could not scale down {operator_ns}/{operator_sts}. Nothing was changed.")
+        print("  Check the StatefulSet name and your RBAC, then retry.")
+        return False
+    pod_gone = kubectl_run(
         "-n", operator_ns, "wait", "--for=delete",
         f"pod/{operator_sts}-0", "--timeout=60s",
     )
+    if pod_gone.returncode != 0:
+        # A live operator would recreate the webhook we are about to delete.
+        print()
+        print(f"  ERROR: operator pod {operator_sts}-0 did not terminate within 60s.")
+        print("  Scaling the operator back up; the webhook was not touched.")
+        kubectl_run(
+            "-n", operator_ns, "scale", "statefulset", operator_sts, "--replicas=1",
+            capture_output=False,
+        )
+        return False
 
     print(f"  [2/7] Removing admission webhook ({webhook})...")
     kubectl_run(
@@ -829,6 +848,10 @@ def rollback_with_webhook_handling(
         capture_output=False,
     )
 
+    failures: list[str] = []
+    # Steps 5-6 failing leaves the webhook missing or the operator at zero even when the
+    # CR rollback itself landed, so they fail the run too, reported separately.
+    restore_failures: list[str] = []
     print("  [3/7] Recovering Helm release state...")
     if release_name and release_ns:
         status = read_helm_release_status(release_name, release_ns)
@@ -839,11 +862,17 @@ def rollback_with_webhook_handling(
             )
             last_good = read_last_good_revision(release_name, release_ns)
             if last_good:
-                helm_run(
+                helm_rb = helm_run(
                     "rollback", release_name, last_good, "-n", release_ns,
                     capture_output=False,
                 )
-                print(f"    Rolled back to revision {last_good}.")
+                if helm_rb.returncode == 0:
+                    print(f"    Rolled back to revision {last_good}.")
+                else:
+                    print(f"    ERROR: helm rollback to revision {last_good} failed.")
+                    failures.append(
+                        f"helm rollback {release_name} {last_good} -n {release_ns}"
+                    )
             else:
                 print("    WARN: no successful revision found. Proceeding with helmfile apply.")
         else:
@@ -852,9 +881,12 @@ def rollback_with_webhook_handling(
         print("    WARN: could not read release info from helmfile. Skipping Helm recovery.")
 
     print("  [4/7] Applying rollback via helmfile...")
-    subprocess.run(
+    apply = subprocess.run(
         ["helmfile", "--kube-context", kube_ctx, "apply"], cwd=chart_dir, check=False
     )
+    if apply.returncode != 0:
+        print(f"    ERROR: helmfile apply failed (exit {apply.returncode}).")
+        failures.append(f"helmfile apply in {chart_dir}")
 
     print("  [5/7] Recreating webhook via operator helmfile sync...")
     operator_dir = ""
@@ -872,25 +904,61 @@ def rollback_with_webhook_handling(
                 break
             search_base = search_base.parent
     if operator_dir:
-        subprocess.run(
+        webhook_sync = subprocess.run(
             ["helmfile", "--kube-context", kube_ctx, "sync"],
             cwd=Path(operator_dir),
             check=False,
         )
+        if webhook_sync.returncode != 0:
+            print(
+                f"    ERROR: helmfile sync in {operator_dir} failed. "
+                "Recreate the webhook manually."
+            )
+            restore_failures.append(f"webhook recreate (helmfile sync in {operator_dir})")
     elif operator_chart_dir:
         print(
-            f"    WARN: operator chart dir '{operator_chart_dir}' not found. "
+            f"    ERROR: operator chart dir '{operator_chart_dir}' not found. "
             "Recreate the webhook manually."
         )
+        restore_failures.append(f"webhook recreate (operator chart dir '{operator_chart_dir}' not found)")
     else:
         print("    SKIP: CR_OPERATOR_CHART_DIR not configured. Recreate the webhook manually.")
 
     print("  [6/7] Scaling operator back up and waiting for Ready...")
-    kubectl_run(
+    scale_up = kubectl_run(
         "-n", operator_ns, "scale", "statefulset", operator_sts, "--replicas=1",
         capture_output=False,
     )
+    if scale_up.returncode != 0:
+        print(
+            f"    ERROR: scale-up failed. Run: kubectl --context {kube_ctx} "
+            f"-n {operator_ns} scale sts {operator_sts} --replicas=1"
+        )
+        restore_failures.append(f"operator scale-up ({operator_ns}/{operator_sts})")
     wait_for_operator_ready(operator_ns, operator_sts, DEFAULT_OPERATOR_READY_TIMEOUT)
+
+    if failures:
+        print()
+        print("Rollback FAILED: the CR was not rolled back.")
+        print("  Steps 5-6 still ran to restore the webhook and operator.")
+        print("  Failed step(s):")
+        for step in failures + restore_failures:
+            print(f"    - {step}")
+        print("  Next: read the error above, then check")
+        print(f"    helm --kube-context {kube_ctx} history <release> -n <ns>")
+        print(f"    kubectl --context {kube_ctx} -n <ns> get {component_label}")
+        print("  and re-run the rollback once the cause is fixed.")
+        return False
+
+    if restore_failures:
+        print()
+        print("Rollback INCOMPLETE: the CR rollback was applied, but the operator side was not restored.")
+        print("  Failed step(s):")
+        for step in restore_failures:
+            print(f"    - {step}")
+        print("  Fix those by hand (see the ERROR lines above) before relying on the CR;")
+        print(f"  then confirm with: kubectl --context {kube_ctx} -n <ns> get {component_label}")
+        return False
 
     print("  [7/7] Waiting for CR to reach Ready state...")
     wait_for_cr_ready(component_label, helmfile_path, DEFAULT_CR_READY_TIMEOUT)
@@ -898,6 +966,7 @@ def rollback_with_webhook_handling(
     print()
     print("Rollback complete! Cluster CR has been restored to the backup version.")
     print(f"Final status: kubectl -n <ns> get {component_label}")
+    return True
 
 
 def handle_downgrade_rollback(
@@ -908,9 +977,12 @@ def handle_downgrade_rollback(
     backup_ver: str,
     *,
     operator_chart_label: str = "operator-dir",
-) -> None:
+) -> bool:
     """Print the CR downgrade warning + offer auto-webhook rollback + emit
     the 7-step manual instructions when auto is declined or config-incomplete.
+
+    Returns the auto-rollback result, or True when only the manual
+    instructions were printed (the file restore already succeeded).
 
     Shared by ``local_cr_version`` and ``external_oci_cr_version``
     — both consumers print the identical block aside from the step-5 chart
@@ -930,8 +1002,7 @@ def handle_downgrade_rollback(
         print()
         auto_apply = input("  Automatically handle the webhook and apply rollback? [y/N]: ").strip()
         if auto_apply.lower().startswith("y"):
-            rollback_with_webhook_handling(config, chart_dir, helmfile_path)
-            return
+            return rollback_with_webhook_handling(config, chart_dir, helmfile_path)
     # Every step names the context too: copy-pasting these must not fall back to the current one.
     ctx = kube_context() or "<kube-context>"
     print()
@@ -947,3 +1018,4 @@ def handle_downgrade_rollback(
         f"    7. Wait for CR: kubectl --context {ctx} -n <ns> wait {config['COMPONENT_LABEL']}/"
         f"{config['COMPONENT_LABEL']} --for=jsonpath='{{.status.phase}}'=Ready --timeout=300s"
     )
+    return True

@@ -274,11 +274,11 @@ def _do_rollback(
     print(f"  Restored {config['VALUES_FILE']}")
 
     if is_downgrade:
-        handle_downgrade_rollback(
+        ok = handle_downgrade_rollback(
             config, chart_dir, helmfile_path, live_ver, backup_ver,
             operator_chart_label="eck-operator-dir",
         )
-        return 0
+        return 0 if ok else 1
 
     print()
     print("Rollback complete! Run 'helmfile diff' to verify, then 'helmfile apply'.")
@@ -864,11 +864,14 @@ def _do_upgrade_chart(
                     "-d", str(dest), "--untar",
                 ],
                 capture_output=True,
+                text=True,
                 check=False,
             )
             if rc.returncode != 0:
                 print(f"  ERROR: helm pull failed for {chart_url}@{ver}.")
-                print("         Check that the version is published and accessible.")
+                print("         Check that the version is published and accessible. Details:")
+                for line in (rc.stderr or "").splitlines():
+                    print(f"    {line}")
                 return 1
         print(f"  Pulled {current} and {target}.")
 
@@ -930,6 +933,12 @@ def _do_upgrade_chart(
             text=True,
             check=False,
         )
+        # diff exits 1 on differences, >1 on trouble (empty stdout must not read as "identical").
+        if diff_proc.returncode > 1:
+            print(f"  ERROR: diff of the rendered manifests failed (exit {diff_proc.returncode}).")
+            for line in (diff_proc.stderr or "").splitlines():
+                print(f"    {line}")
+            return 1
         diff_out = diff_proc.stdout
         if not diff_out:
             print(
