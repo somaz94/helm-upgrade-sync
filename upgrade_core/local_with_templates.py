@@ -882,12 +882,13 @@ def _apply_upgrade(
 
     # Patch _pod.tpl when applicable.
     pod_tpl = templates_dir / "_pod.tpl"
+    pod_tpl_patched = False
     if not custom_pod_patch or not pod_tpl.is_file():
         print(
             "  _pod.tpl: skipped (this chart does not use _pod.tpl patching)"
         )
     elif "persistentVolumeClaims.enabled" not in pod_tpl.read_text():
-        _patch_pod_tpl(pod_tpl, custom_pod_patch)
+        pod_tpl_patched = _patch_pod_tpl(pod_tpl, custom_pod_patch) == 0
     else:
         print("  _pod.tpl: PVC support already in upstream, no patch needed")
 
@@ -933,16 +934,20 @@ def _apply_upgrade(
         config,
         current_version,
         latest_version,
-        extra_sections=[
-            [
-                " Custom templates preserved:",
-                *(f"   - templates/{ct}" for ct in custom_template_list),
-                "   - templates/_pod.tpl (PVC patch)",
-            ]
-        ],
+        extra_sections=_preserved_sections(list(custom_saved), pod_tpl_patched),
         next_steps=_next_steps(chart_dir),
     )
     return 0
+
+
+def _preserved_sections(
+    preserved: list[str], pod_tpl_patched: bool,
+) -> list[list[str]]:
+    """Footer section for what survived the upstream sync; none when nothing did."""
+    lines = [f"   - templates/{ct}" for ct in preserved]
+    if pod_tpl_patched:
+        lines.append("   - templates/_pod.tpl (PVC patch)")
+    return [[" Custom templates preserved:", *lines]] if lines else []
 
 
 def _next_steps(chart_dir: Path) -> list[str]:

@@ -216,6 +216,27 @@ class PatchPodTplTests(unittest.TestCase):
         self.assertIn("PVC_PATCH_LINE_2", text)
 
 
+class PreservedSectionsTests(unittest.TestCase):
+    def test_lists_templates_and_pod_patch(self) -> None:
+        self.assertEqual(
+            lwt._preserved_sections(["pv.yaml", "pvc.yaml"], True),
+            [[
+                " Custom templates preserved:",
+                "   - templates/pv.yaml",
+                "   - templates/pvc.yaml",
+                "   - templates/_pod.tpl (PVC patch)",
+            ]],
+        )
+
+    def test_pod_patch_line_only_when_patched(self) -> None:
+        sections = lwt._preserved_sections(["pv.yaml"], False)
+        self.assertNotIn("   - templates/_pod.tpl (PVC patch)", sections[0])
+
+    def test_nothing_preserved_prints_no_section(self) -> None:
+        # A config with empty CUSTOM_TEMPLATES and CUSTOM_POD_PATCH preserves nothing.
+        self.assertEqual(lwt._preserved_sections([], False), [])
+
+
 # =============================================================
 # _download_chart_helm / _download_chart_git — subprocess mocking
 # =============================================================
